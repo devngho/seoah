@@ -64,6 +64,11 @@ export default function Game() {
     () => new Set(forbiddenPoints().map(([r, c]) => `${r}-${c}`)),
   );
 
+  const lastMove = createMemo(() => {
+    const history = moveHistory();
+    return history.length > 0 ? history[history.length - 1] : null;
+  });
+
   function applyState(state: GameState) {
     setBoard(fromApiBoard(state.board));
     setCurrentTurn(fromApiStone(state.turn));
@@ -188,6 +193,7 @@ export default function Game() {
               board={board()}
               onCellClick={handleCellClick}
               forbiddenSet={forbiddenSet()}
+              lastMove={lastMove()}
             />
             <Show when={winner()}>
               <div class="result-banner">
