@@ -3,7 +3,7 @@ package config
 const BoardSize = 15
 const WinLength = 5
 
-const DefaultSearchDepth = 6
+const DefaultSearchDepth = 8
 const DefaultMaxNodes = 20000000
 
 const LineWindowRadius = 4
@@ -17,8 +17,8 @@ const (
 )
 
 const (
-	DefaultSoftmaxEnabled     = true
+	DefaultSoftmaxEnabled     = false
 	DefaultSoftmaxTemperature = 0.1
-	DefaultSoftmaxTopP        = 0.9
+	DefaultSoftmaxTopP        = 0.95
 	DefaultSoftmaxSeed        = 42
 )

@@ -763,6 +763,9 @@ func (e *Engine) alphabeta(b *board.Board, depth int, alpha, beta int, player bo
 	movesTried := 0
 
 	for _, m := range moves {
+		if movesTried >= maxBranch {
+			break
+		}
 		if e.budgetExceeded() {
 			break // 예산 소진: 남은 형제 수들은 더 안 보고 지금까지의 best로 반환
 		}
@@ -812,14 +815,128 @@ func (e *Engine) alphabeta(b *board.Board, depth int, alpha, beta int, player bo
 	return best
 }
 
+const maxBranch = 15 // 루트 아래 노드에서 볼 최대 수
+
+// 가운데(착수점)를 제외한 8칸 × (빈칸, 내 돌, 막힘)
+var lineTable [6561]int
+
+func init() {
+	for code := range lineTable {
+		var w [config.LineWindowSize]byte
+		c := code
+		for i := range w {
+			if i == config.LineWindowRadius {
+				w[i] = 'S'
+				continue
+			}
+			w[i] = "_So"[c%3]
+			c /= 3
+		}
+		lineTable[code] = scoreLine(w)
+	}
+}
+
+func scoreLine(w [config.LineWindowSize]byte) int {
+	best := 1
+	var winPoints [config.LineWindowSize]bool
+
+	// 5칸 창: 5목, 4(띈4 포함), 막힌 3, 막힌 2
+	for i := 0; i+5 <= len(w); i++ {
+		stones, empty, blocked := 0, -1, false
+		for j := i; j < i+5; j++ {
+			switch w[j] {
+			case 'S':
+				stones++
+			case '_':
+				empty = j
+			default:
+				blocked = true
+			}
+		}
+		if blocked {
+			continue
+		}
+		switch stones {
+		case 5:
+			return 1000000
+		case 4:
+			winPoints[empty] = true // 여기 두면 5목
+		case 3:
+			best = max(best, 100)
+		case 2:
+			best = max(best, 10)
+		}
+	}
+
+	wins := 0
+	for _, p := range winPoints {
+		if p {
+			wins++
+		}
+	}
+	if wins >= 2 {
+		return 100000 // 열린 4
+	}
+	if wins == 1 {
+		return 10000 // 막힌 4, 띈4
+	}
+
+	// 양끝이 빈 6칸 창: 열린 3(띈3 포함), 열린 2
+	for i := 0; i+6 <= len(w); i++ {
+		if w[i] != '_' || w[i+5] != '_' {
+			continue
+		}
+		stones, blocked := 0, false
+		for j := i + 1; j < i+5; j++ {
+			if w[j] == 'S' {
+				stones++
+			} else if w[j] != '_' {
+				blocked = true
+			}
+		}
+		if blocked {
+			continue
+		}
+		if stones == 3 {
+			return 1000
+		}
+		if stones == 2 {
+			best = max(best, 100)
+		}
+	}
+	return best
+}
+
+func pointScore(b *board.Board, y, x int, s board.Stone) int {
+	total := 0
+	for _, d := range board.Directions {
+		w := lineWindow(b, y, x, d[0], d[1], s)
+		code, mul := 0, 1
+		for i, c := range w {
+			if i == config.LineWindowRadius {
+				continue
+			}
+			switch c {
+			case 'S':
+				code += mul
+			case 'o':
+				code += 2 * mul
+			}
+			mul *= 3
+		}
+		total += lineTable[code]
+	}
+	return total
+}
+
 // orderMoves: 각 후보 수를 놓아봤을 때의 즉석 점수(연속 길이)로 정렬해서
 // 알파베타 가지치기 효율을 높임.
 func (e *Engine) orderMoves(b *board.Board, moves [][2]int, player board.Stone, depth int, isRoot bool, preferredMove [2]int, hasPreferredMove bool) [][2]int {
 	scores := e.scoreBufs[depth][:0]
 	for _, m := range moves {
-		b.Set(m[0], m[1], player)
-		s := maxRunLength(b, m[0], m[1], player)
-		b.Set(m[0], m[1], board.Empty)
+		attack := pointScore(b, m[0], m[1], player)
+		defense := pointScore(b, m[0], m[1], board.Opponent(player))
+		s := attack + attack/10 + defense // 같은 급이면 공격 우선
 		if hasPreferredMove && m == preferredMove {
 			s += 10_000_000 // 전치표/PV에서 가져온 수를 가장 먼저 탐색
 		} else if isRoot && e.hasPV && m == e.pvMove {
