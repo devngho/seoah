@@ -352,6 +352,11 @@ type Engine struct {
 	pvMove [2]int
 	hasPV  bool
 
+	// 현재 반복의 루트 깊이. rootDepth-depth = 루트에서 몇 수 내려왔는지(ply).
+	rootDepth int
+	// 마지막 루트 탐색에서 계산한 후보별 점수 (패배 확정 시 방어 수 선택에 사용)
+	rootResults []moveResult
+
 	// Softmax + top-p 샘플링: 활성화하면 마지막 depth의 루트 수 선택에서
 	// 단순 argmax 대신, 각 후보 수의 평가치에 softmax를 적용해 확률적으로
 	// 하나를 뽑는다. top-p(누적 확률 p)로 후보를 추리고, 그 안에서만
@@ -463,13 +468,23 @@ func (e *Engine) FindBestMove(b *board.Board, player board.Stone) (int, int, int
 		} else {
 			y, x, score = e.searchRootParallel(b, player, depth)
 		}
+		// 노드 예산이 중간에 끊긴 반복은 상대 응수를 안 본 점수가 섞여 있으므로
+		// 버리고 직전 depth의 결과를 쓴다. (직전 결과가 없으면 그대로 사용)
+		if e.budgetExceeded() && bestY != -1 {
+			break
+		}
 		if y != -1 {
 			bestY, bestX, bestScore = y, x, score
 			// 다음(depth+1) 반복에서 이 수를 최우선으로 탐색하도록 기록.
 			e.pvMove = [2]int{y, x}
 			e.hasPV = true
 		}
-		if bestScore >= config.WinScore {
+		if bestScore >= mateThreshold {
+			break
+		}
+		if y != -1 && bestScore <= -mateThreshold {
+			// 패배 확정: 상대가 실수할 수 있으므로 위협부터 막는 수를 고른다.
+			bestY, bestX, bestScore = e.bestDefense(b, player)
 			break
 		}
 	}
@@ -480,6 +495,7 @@ func (e *Engine) FindBestMove(b *board.Board, player board.Stone) (int, int, int
 }
 
 func (e *Engine) searchRoot(b *board.Board, player board.Stone, depth int) (int, int, int) {
+	e.rootDepth = depth
 	moves := e.GenerateMoves(b, depth)
 	moves = e.orderMoves(b, moves, player, depth, true, e.pvMove, e.hasPV)
 
@@ -496,7 +512,7 @@ func (e *Engine) searchRoot(b *board.Board, player board.Stone, depth int) (int,
 		b.Set(y, x, player)
 		var score int
 		if CheckWinAt(b, y, x, player) {
-			score = config.WinScore
+			score = config.WinScore - 1
 		} else {
 			score = -e.alphabeta(b, depth-1, -beta, -alpha, board.Opponent(player))
 		}
@@ -565,6 +581,7 @@ func (e *Engine) evaluateRootMoves(b *board.Board, player board.Stone, depth int
 			// 공유 카운터 포인터를 그대로 물려받는다 (워커마다 따로 세면 안 됨).
 			workerEngine := newEngine(e.Config, e.MaxDepth, e.tt)
 			workerEngine.Radius = e.Radius
+			workerEngine.rootDepth = depth
 			workerEngine.MaxNodes = e.MaxNodes
 			workerEngine.nodesVisited = e.nodesVisited
 
@@ -584,7 +601,7 @@ func (e *Engine) evaluateRootMoves(b *board.Board, player board.Stone, depth int
 
 				var score int
 				if CheckWinAt(&boardCopy, y, x, player) {
-					score = config.WinScore
+					score = config.WinScore - 1
 				} else {
 					alpha := int(atomic.LoadInt64(&sharedAlpha))
 					score = -workerEngine.alphabeta(&boardCopy, depth-1, config.NegInf, -alpha, board.Opponent(player))
@@ -620,6 +637,7 @@ func (e *Engine) evaluateRootMoves(b *board.Board, player board.Stone, depth int
 // (argmax). searchRoot과 결과 자체는 같지만 goroutine으로 나눠서 계산한다.
 func (e *Engine) searchRootParallel(b *board.Board, player board.Stone, depth int) (int, int, int) {
 	results := e.evaluateRootMoves(b, player, depth)
+	e.rootResults = results
 	if len(results) == 0 {
 		return -1, -1, config.NegInf
 	}
@@ -640,6 +658,7 @@ func (e *Engine) searchRootParallel(b *board.Board, player board.Stone, depth in
 // 확률적으로 하나를 선택한다.
 func (e *Engine) searchRootSoftmaxTopP(b *board.Board, player board.Stone, depth int) (int, int, int) {
 	results := e.evaluateRootMoves(b, player, depth)
+	e.rootResults = results
 	if len(results) == 0 {
 		return -1, -1, config.NegInf
 	}
@@ -730,13 +749,15 @@ func (e *Engine) alphabeta(b *board.Board, depth int, alpha, beta int, player bo
 	var preferredMove [2]int
 	hasPreferredMove := false
 
+	ply := e.rootDepth - depth
+
 	if entry, ok := e.tt.Probe(key); ok {
 		preferredMove, hasPreferredMove = decodeMove(entry.move)
 
 		// 얕은 결과라도 최선 수는 후보 정렬에 재사용한다.
 		// 점수는 현재 요청한 깊이 이상으로 탐색된 경우에만 재사용한다.
 		if int(entry.depth) >= depth {
-			score := int(entry.score)
+			score := scoreFromTT(int(entry.score), ply)
 			switch entry.bound {
 			case ttExact:
 				return score
@@ -779,7 +800,7 @@ func (e *Engine) alphabeta(b *board.Board, depth int, alpha, beta int, player bo
 		b.Set(y, x, player)
 		var score int
 		if CheckWinAt(b, y, x, player) {
-			score = config.WinScore
+			score = config.WinScore - (ply + 1) // 빨리 이길수록 높은 점수
 		} else {
 			score = -e.alphabeta(b, depth-1, -beta, -alpha, board.Opponent(player))
 		}
@@ -810,7 +831,7 @@ func (e *Engine) alphabeta(b *board.Board, depth int, alpha, beta int, player bo
 		} else if best >= betaOriginal {
 			bound = ttLowerBound
 		}
-		e.tt.Store(key, depth, best, bound, bestMove)
+		e.tt.Store(key, depth, scoreToTT(best, ply), bound, bestMove)
 	}
 	return best
 }
