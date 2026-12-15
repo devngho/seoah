@@ -368,6 +368,10 @@ type Engine struct {
 	MaxNodes     int64
 	nodesVisited *int64
 
+	// Deadline: 이 시각이 지나면 탐색을 중단한다. (zero = 제한 없음)
+	// depth 1은 둘 수를 반드시 하나 얻어야 하므로 끝까지 탐색한다.
+	Deadline time.Time
+
 	// 반복 심화와 병렬 루트 작업자들이 공유하는 전치표.
 	tt *TranspositionTable
 }
@@ -424,6 +428,9 @@ func newEngine(cfg renju.RenjuConfig, maxDepth int, tt *TranspositionTable) *Eng
 }
 
 func (e *Engine) budgetExceeded() bool {
+	if e.rootDepth > 1 && !e.Deadline.IsZero() && !time.Now().Before(e.Deadline) {
+		return true
+	}
 	return e.MaxNodes > 0 && atomic.LoadInt64(e.nodesVisited) >= e.MaxNodes
 }
 
@@ -454,6 +461,7 @@ func (e *Engine) FindBestMove(b *board.Board, player board.Stone) (int, int, int
 	// 이전 호출에서 남은 PV 수를 그대로 들고 가면 안 된다. depth=1 탐색
 	// 전에는 PV 수가 없는 상태로 시작한다.
 	e.hasPV = false
+	e.rootDepth = 0
 	atomic.StoreInt64(e.nodesVisited, 0) // 이번 요청의 노드 카운트를 0부터 다시 시작
 
 	for depth := 1; depth <= e.MaxDepth; depth++ {
@@ -461,6 +469,7 @@ func (e *Engine) FindBestMove(b *board.Board, player board.Stone) (int, int, int
 			break // 이전 depth에서 이미 노드 예산을 다 썼으면 더 깊이 들어가지 않음
 		}
 		var y, x, score int
+		e.rootDepth = depth
 		if e.Softmax.Enabled && depth == e.MaxDepth {
 			// 마지막 depth에서만 확률적 선택 사용. 그 이전 depth들은 PV(최선 수)를
 			// 안정적으로 쌓아서 move ordering 품질을 유지하기 위해 argmax 그대로 둔다.
@@ -584,6 +593,7 @@ func (e *Engine) evaluateRootMoves(b *board.Board, player board.Stone, depth int
 			workerEngine.rootDepth = depth
 			workerEngine.MaxNodes = e.MaxNodes
 			workerEngine.nodesVisited = e.nodesVisited
+			workerEngine.Deadline = e.Deadline
 
 			for m := range jobs {
 				if e.budgetExceeded() {

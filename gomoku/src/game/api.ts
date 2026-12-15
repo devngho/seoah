@@ -8,7 +8,7 @@ export interface RenjuConfig {
   forbidOverline: boolean;
 }
 
-export type GameStatus = "playing" | "win" | "draw";
+export type GameStatus = "playing" | "win" | "draw" | "timeout";
 
 export interface MoveRecord {
   row: number;
@@ -24,6 +24,9 @@ export interface GameState {
   winner?: Stone;
   history: MoveRecord[];
   forbiddenMoves: [number, number][];
+  /** 응답 시점의 남은 시간(ms). 시간 판정은 서버가 한다. */
+  blackTimeMs: number;
+  whiteTimeMs: number;
 }
 
 export interface BestMoveResult extends GameState {

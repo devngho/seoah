@@ -9,6 +9,11 @@ const DefaultMaxNodes = 20000000
 const LineWindowRadius = 4
 const LineWindowSize = LineWindowRadius*2 + 1 // 9
 
+const (
+	InitialTimeSeconds = 60
+	IncrementSeconds   = 1
+)
+
 const WinScore = 1_000_000_000
 
 const (
@@ -17,8 +22,8 @@ const (
 )
 
 const (
-	DefaultSoftmaxEnabled     = false
+	DefaultSoftmaxEnabled     = true
 	DefaultSoftmaxTemperature = 0.1
-	DefaultSoftmaxTopP        = 0.95
+	DefaultSoftmaxTopP        = 0.8
 	DefaultSoftmaxSeed        = 42
 )

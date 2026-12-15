@@ -331,3 +331,29 @@ body {
   pointer-events: none;
   text-shadow: 0 0 3px rgba(0, 0, 0, 0.8);
 }
+
+/* 대국 시계 */
+.clocks { display: flex; gap: 0.8rem; }
+
+.clock {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem 1.1rem;
+  color: var(--cream-dim);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.clock--active { color: var(--cream); border-color: var(--brass); }
+.clock--low .clock__time { color: #ff8a80; }
+
+.clock__time {
+  font-size: 1.4rem;
+  min-width: 4ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.result-banner__reason { margin: 0; font-size: 0.9rem; color: var(--cream-dim); }

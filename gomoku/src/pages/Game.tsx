@@ -1,4 +1,12 @@
-import { createEffect, createMemo, createSignal, Show, For } from "solid-js";
+import {
+  batch,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  Show,
+  For,
+} from "solid-js";
 import {
   BOARD_SIZE,
   type Stone,
@@ -8,6 +16,7 @@ import {
 } from "../game/engine";
 import {
   createGame,
+  getGameState,
   placeMove,
   requestBestMove,
   type GameState,
@@ -36,6 +45,13 @@ function fromApiBoard(board: ApiStone[][]): Board {
   return board.map((row) => row.map(fromApiStone));
 }
 
+function formatTime(ms: number): string {
+  // 10초 미만은 0.1초 단위까지 표시
+  if (ms < 10_000) return (Math.ceil(ms / 100) / 10).toFixed(1);
+  const sec = Math.ceil(ms / 1000);
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+
 function isAiTurn(mode: GameMode, turn: Stone): boolean {
   if (mode === "ai-vs-ai") return true;
   if (mode === "black") return turn === "white";
@@ -60,6 +76,42 @@ export default function Game() {
   const [moveError, setMoveError] = createSignal<string | null>(null);
   const [isReviewing, setIsReviewing] = createSignal(false);
 
+  // 서버가 알려준 남은 시간과 그 값을 받은 시각
+  const [clock, setClock] = createSignal({ black: 0, white: 0, at: 0 });
+  const [now, setNow] = createSignal(performance.now());
+
+  const timeLeft = (color: "black" | "white") => {
+    const c = clock();
+    const running = status() === "playing" && currentTurn() === color;
+    const elapsed = running ? Math.max(0, now() - c.at) : 0;
+    return Math.max(0, c[color] - elapsed);
+  };
+
+  // 화면 시계 갱신. 0이 되면 서버에 상태를 물어 시간패를 확정한다.
+  let syncing = false;
+  const timer = setInterval(() => {
+    setNow(performance.now());
+    const id = gameId();
+    const turn = currentTurn();
+    if (!mode() || !id || !turn || status() !== "playing") return;
+    if (timeLeft(turn) > 0 || syncing) return;
+
+    syncing = true;
+    getGameState(id)
+      .then((state) => {
+        // 그 사이 새 게임이 시작됐거나 더 최신 상태를 받았으면 버린다.
+        if (gameId() !== id || state.history.length < moveHistory().length)
+          return;
+        applyState(state);
+      })
+      .catch((e) => {
+        if (gameId() !== id) return;
+        setMoveError(e instanceof Error ? e.message : "상태 조회 실패");
+      })
+      .finally(() => (syncing = false));
+  }, 100);
+  onCleanup(() => clearInterval(timer));
+
   const forbiddenSet = createMemo(
     () => new Set(forbiddenPoints().map(([r, c]) => `${r}-${c}`)),
   );
@@ -70,12 +122,20 @@ export default function Game() {
   });
 
   function applyState(state: GameState) {
+    // 한 번에 반영해야 effect가 일부만 바뀐 상태를 보지 않는다.
+    batch(() => updateSignals(state));
+  }
+
+  function updateSignals(state: GameState) {
+    const at = performance.now();
+    setNow(at);
+    setClock({ black: state.blackTimeMs, white: state.whiteTimeMs, at });
     setBoard(fromApiBoard(state.board));
     setCurrentTurn(fromApiStone(state.turn));
     setStatus(state.status);
     if (state.status === "draw") {
       setWinner("draw");
-    } else if (state.status === "win") {
+    } else if (state.status === "win" || state.status === "timeout") {
       setWinner(fromApiStone(state.winner ?? 0));
     } else {
       setWinner(null);
@@ -186,6 +246,17 @@ export default function Game() {
               thinking={thinking()}
               winner={winner()}
             />
+            <div class="clocks">
+              <For each={["black", "white"] as const}>
+                {(color) => (
+                  <PlayerClock
+                    color={color}
+                    ms={timeLeft(color)}
+                    active={status() === "playing" && currentTurn() === color}
+                  />
+                )}
+              </For>
+            </div>
             <Show when={moveError()}>
               <p class="ai-error">{moveError()}</p>
             </Show>
@@ -197,6 +268,11 @@ export default function Game() {
             />
             <Show when={winner()}>
               <div class="result-banner">
+                <Show when={status() === "timeout"}>
+                  <p class="result-banner__reason">
+                    {winner() === "black" ? "백" : "흑"} 시간 초과
+                  </p>
+                </Show>
                 <p class="result-banner__text">
                   {winner() === "draw"
                     ? "무승부입니다"
@@ -299,6 +375,26 @@ function TurnBar(props: {
     <div class="turn-bar">
       <span class={`stone stone--${props.turn ?? "black"} turn-bar__stone`} />
       <span>{label()}</span>
+    </div>
+  );
+}
+
+function PlayerClock(props: {
+  color: "black" | "white";
+  ms: number;
+  active: boolean;
+}) {
+  return (
+    <div
+      class="clock"
+      classList={{
+        "clock--active": props.active,
+        "clock--low": props.ms < 10_000,
+      }}
+    >
+      <span class={`stone stone--${props.color} turn-bar__stone`} />
+      <span>{props.color === "black" ? "흑" : "백"}</span>
+      <span class="clock__time">{formatTime(props.ms)}</span>
     </div>
   );
 }

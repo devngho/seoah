@@ -24,6 +24,7 @@ const (
 	StatusPlaying GameStatus = "playing"
 	StatusWin     GameStatus = "win"
 	StatusDraw    GameStatus = "draw"
+	StatusTimeout GameStatus = "timeout" // 시간패. Winner는 상대방
 )
 
 type jobKind int
@@ -33,6 +34,7 @@ const (
 	jobGetState
 	jobPlaceMove
 	jobBestMove
+	jobSearchDone
 )
 
 type job struct {
@@ -45,7 +47,14 @@ type job struct {
 	row, col int
 	place    bool
 
+	search *searchResult // jobSearchDone 전용
+
 	resp chan jobResult
+}
+
+// searchResult: 탐색 goroutine이 워커에게 돌려주는 결과.
+type searchResult struct {
+	y, x, score int
 }
 
 type jobResult struct {
@@ -71,6 +80,9 @@ type GameSession struct {
 	Status             GameStatus
 	Winner             board.Stone
 	CreatedAt          time.Time
+	Clock              Clock
+	searching          bool // 엔진이 탐색 중
+	placing            bool // 탐색 중이며 결과를 실제로 착수할 예정
 }
 
 type GameStateDTO struct {
@@ -81,6 +93,8 @@ type GameStateDTO struct {
 	Winner         int          `json:"winner,omitempty"`
 	History        []MoveRecord `json:"history"`
 	ForbiddenMoves [][2]int     `json:"forbiddenMoves"`
+	BlackTimeMs    int64        `json:"blackTimeMs"`
+	WhiteTimeMs    int64        `json:"whiteTimeMs"`
 }
 
 type GameManager struct {
@@ -104,6 +118,8 @@ func (m *GameManager) process(j job) {
 		m.processPlaceMove(j)
 	case jobBestMove:
 		m.processBestMove(j)
+	case jobSearchDone:
+		m.processSearchDone(j)
 	}
 }
 
@@ -132,6 +148,7 @@ func (m *GameManager) processCreateGame(j job) {
 		transpositionTable: engine.NewTranspositionTable(0),
 		Status:             StatusPlaying,
 		CreatedAt:          time.Now(),
+		Clock:              newClock(time.Now()),
 	}
 	m.games[g.ID] = g
 	j.resp <- jobResult{state: g.toDTO()}
@@ -151,6 +168,7 @@ func (m *GameManager) processGetState(j job) {
 		j.resp <- jobResult{err: err}
 		return
 	}
+	g.checkTimeout(time.Now())
 	j.resp <- jobResult{state: g.toDTO()}
 }
 
@@ -160,6 +178,17 @@ func (m *GameManager) processPlaceMove(j job) {
 		j.resp <- jobResult{err: err}
 		return
 	}
+	// 이번 요청에서 시간 초과가 확인되면 에러 대신 종료된 상태를 돌려준다.
+	wasPlaying := g.Status == StatusPlaying
+	g.checkTimeout(time.Now())
+	if wasPlaying && g.Status == StatusTimeout {
+		j.resp <- jobResult{state: g.toDTO()}
+		return
+	}
+	if g.placing {
+		j.resp <- jobResult{err: fmt.Errorf("엔진이 착수를 계산 중입니다")}
+		return
+	}
 	if err := applyMove(g, j.row, j.col, g.Turn); err != nil {
 		j.resp <- jobResult{err: err}
 		return
@@ -167,14 +196,27 @@ func (m *GameManager) processPlaceMove(j job) {
 	j.resp <- jobResult{state: g.toDTO()}
 }
 
+// processBestMove: 탐색은 별도 goroutine에서 돌린다. 워커가 탐색을 기다리면
+// 그동안 다른 요청(상태 조회, 다른 게임의 착수)이 모두 멈춰 시간 판정이 틀어진다.
 func (m *GameManager) processBestMove(j job) {
 	g, err := m.lookup(j.gameID)
 	if err != nil {
 		j.resp <- jobResult{err: err}
 		return
 	}
+	now := time.Now()
+	wasPlaying := g.Status == StatusPlaying
+	g.checkTimeout(now)
+	if wasPlaying && g.Status == StatusTimeout {
+		j.resp <- jobResult{state: g.toDTO()}
+		return
+	}
 	if g.Status != StatusPlaying {
 		j.resp <- jobResult{err: fmt.Errorf("이미 종료된 게임입니다")}
+		return
+	}
+	if g.searching {
+		j.resp <- jobResult{err: fmt.Errorf("엔진이 이미 탐색 중입니다")}
 		return
 	}
 
@@ -184,10 +226,42 @@ func (m *GameManager) processBestMove(j job) {
 	eng := engine.NewEngineWithTranspositionTable(g.Config, g.Depth, g.transpositionTable)
 	eng.SetSoftmaxTopP(g.Softmax)
 	eng.MaxNodes = g.MaxNodes
-	y, x, score := eng.FindBestMove(g.Board, g.Turn)
+	eng.Deadline = now.Add(thinkingBudget(g.timeLeft(g.Turn, now), g.Clock.increment))
+
+	g.searching = true
+	g.placing = j.place
+	boardCopy := *g.Board // 탐색은 보드를 바꿔 가며 진행하므로 복사본을 넘긴다
+	turn := g.Turn
+
+	go func() {
+		y, x, score := eng.FindBestMove(&boardCopy, turn)
+		done := j
+		done.kind = jobSearchDone
+		done.search = &searchResult{y: y, x: x, score: score}
+		m.queue <- done
+	}()
+}
+
+// processSearchDone: 탐색 결과를 게임에 반영하고 원래 요청에 응답한다.
+func (m *GameManager) processSearchDone(j job) {
+	g, err := m.lookup(j.gameID)
+	if err != nil {
+		j.resp <- jobResult{err: err}
+		return
+	}
+	g.searching, g.placing = false, false
+	y, x, score := j.search.y, j.search.x, j.search.score
+
+	// 탐색 중에 시간이 다 됐거나 게임이 끝났으면 착수하지 않는다.
+	g.checkTimeout(time.Now())
+	if g.Status != StatusPlaying {
+		j.resp <- jobResult{state: g.toDTO()}
+		return
+	}
 
 	if y == -1 {
 		// 둘 수 있는 합법 수가 없는 극단적인 경우 -> 무승부로 종료
+		g.Clock.remaining[g.Turn] = g.timeLeft(g.Turn, time.Now())
 		g.Status = StatusDraw
 		j.resp <- jobResult{state: g.toDTO()}
 		return
@@ -222,6 +296,13 @@ func applyMove(g *GameSession, y, x int, color board.Stone) error {
 		return fmt.Errorf("렌주 금수 자리입니다: (%d, %d)", y, x)
 	}
 
+	now := time.Now()
+	g.checkTimeout(now)
+	if g.Status != StatusPlaying {
+		return fmt.Errorf("시간이 초과되었습니다")
+	}
+
+	g.pressClock(color, now)
 	g.Board.Set(y, x, color)
 	g.History = append(g.History, MoveRecord{Row: y, Col: x, Color: color})
 
@@ -343,6 +424,7 @@ func (g *GameSession) toDTO() GameStateDTO {
 			}
 		}
 	}
+	now := time.Now()
 	history := g.History
 	if history == nil {
 		history = []MoveRecord{}
@@ -355,6 +437,8 @@ func (g *GameSession) toDTO() GameStateDTO {
 		Winner:         int(g.Winner),
 		History:        history,
 		ForbiddenMoves: forbidden,
+		BlackTimeMs:    g.timeLeft(board.Black, now).Milliseconds(),
+		WhiteTimeMs:    g.timeLeft(board.White, now).Milliseconds(),
 	}
 }
 
