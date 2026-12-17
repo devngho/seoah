@@ -71,7 +71,29 @@ class SessionTest {
 
         assertEquals(listOf("One.", "Two."), sent)
         assertEquals(
-            listOf(UserMessage("count"), ModelMessage(listOf(ModelPart.Text("One. Two."))), UserMessage("stop")),
+            listOf(UserMessage("count"), ModelMessage(listOf(ModelPart.Text("One. Two.$INTERRUPTED"))), UserMessage("stop")),
+            session.history.value
+        )
+    }
+
+    @Test
+    fun `an interruption lets the sentence being sent finish`() = runTest {
+        val session = Session(ScriptedLM(listOf(LMChunk.Text("One. "), LMChunk.Text("Two. "), LMChunk.Text("Three. "))))
+        val sent = mutableListOf<String>()
+
+        session.receive(UserMessage("count"))
+        val reply = launch {
+            session.respond {
+                delay(5000) // speaking takes a while
+                sent += it
+            }
+        }
+        advanceTimeBy(2000) // "One." is being spoken, "Two." is waiting
+        reply.cancelAndJoin()
+
+        assertEquals(listOf("One."), sent)
+        assertEquals(
+            listOf(UserMessage("count"), ModelMessage(listOf(ModelPart.Text("One.$INTERRUPTED")))),
             session.history.value
         )
     }
@@ -127,7 +149,7 @@ class SessionTest {
         reply.cancelAndJoin()
 
         assertEquals(false, tool.finished)
-        assertEquals(listOf(UserMessage("go"), ModelMessage(listOf(ModelPart.Text("Wait.")))), session.history.value)
+        assertEquals(listOf(UserMessage("go"), ModelMessage(listOf(ModelPart.Text("Wait.$INTERRUPTED")))), session.history.value)
     }
 
     @Test

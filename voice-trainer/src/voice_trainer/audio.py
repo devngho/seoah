@@ -50,8 +50,8 @@ def generate_qwen_tts_audios(
                 raise ValueError("Select at least one reference sample.")
             prompts = model.create_voice_clone_prompt(
                 ref_audio=[path for path, _ in references],
-                # ref_text=[text for _, text in references],
-                x_vector_only_mode=True,
+                ref_text=[text for _, text in references],
+                x_vector_only_mode=False,
             )
         for start in trange(0, len(texts), config.audio_batch_size):
             batch = texts[start : start + config.audio_batch_size]

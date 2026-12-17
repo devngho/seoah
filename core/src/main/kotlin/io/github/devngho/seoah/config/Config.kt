@@ -9,12 +9,12 @@ data class Config(
     val lmConfig: LMConfig,
     val discord: DiscordConfig,
     val asr: ASRConfig = ASRConfig(),
-    val tts: TTSConfig = TTSConfig()
+    val tts: TTSConfig = TTSConfig(),
 )
 
 @Serializable
 data class LoggingConfig(
-    val level: Level
+    val level: Level,
 )
 
 @Serializable
@@ -23,21 +23,21 @@ data class LMConfig(
     val apiKey: String,
     val model: String,
     val prompt: String = "You are a helpful assistant.",
-    val etc: Map<String, String> = emptyMap()
+    val etc: Map<String, String> = emptyMap(),
 )
 
 @Serializable
 data class ASRConfig(
-    /** "gemini", or "whisper" for a local Whisper server. */
+    /** "gemini", "whisper", or "koasr". */
     val provider: String = "gemini",
-    /** Whisper only: where a server that is already running takes uploads. Unused when [server] is set. */
+    /** Whisper/KoASR: where a server that is already running takes uploads. Unused when [server] is set. */
     val url: String = "http://127.0.0.1:8080/inference",
-    /** Whisper only: how to start `whisper-server` ourselves. */
+    /** Whisper/KoASR: optional local server launch command. */
     val server: ServerConfig? = null,
     /** Whisper only: a language code such as "ko", or "auto" to detect it. */
     val language: String = "auto",
     /** Whisper only: the model name, for servers that serve several. */
-    val model: String? = null
+    val model: String? = null,
 )
 
 @Serializable
@@ -58,7 +58,7 @@ data class TTSConfig(
      * cosyvoice.cpp only: play audio while it is still being synthesized. Streaming costs the server several
      * times the work, so turn it off where synthesis is slower than speech: the audio then arrives whole.
      */
-    val stream: Boolean = true
+    val stream: Boolean = true,
 )
 
 /** A server for the bot to start itself. It picks the port and adds `--host` and `--port` to [command]. */
@@ -67,11 +67,13 @@ data class ServerConfig(
     /** The program and its arguments, e.g. the model to load. A leading `~/` is the home directory. */
     val command: List<String>,
     val workingDir: String? = null,
-    val startupTimeoutSeconds: Int = 120
+    val startupTimeoutSeconds: Int = 120,
 )
 
 @Serializable
 data class DiscordConfig(
     val token: String,
     val debounceMs: Long = 2500,
+    /** Optional startup selection; [seoah avatar] toggles the current channel at runtime. */
+    val avatarChannelId: Long? = null,
 )

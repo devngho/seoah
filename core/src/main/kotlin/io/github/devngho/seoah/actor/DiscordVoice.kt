@@ -18,7 +18,9 @@ import kotlin.time.TimeSource
  * One voice connection: cuts what each user says into utterances, and plays PCM back.
  * Discord sends every speaker as a separate stream, so each utterance already knows who said it.
  */
-class DiscordVoice : AudioReceiveHandler, AudioSendHandler {
+class DiscordVoice :
+    AudioReceiveHandler,
+    AudioSendHandler {
     private class Utterance {
         val pcm = ByteArrayOutputStream()
         var lastHeard = TimeSource.Monotonic.markNow()
@@ -49,11 +51,12 @@ class DiscordVoice : AudioReceiveHandler, AudioSendHandler {
         while (true) {
             delay(100.milliseconds)
 
-            val finished = synchronized(speaking) {
-                speaking
-                    .filterValues { it.lastHeard.elapsedNow() > SILENCE || it.pcm.size() >= MAX_UTTERANCE_BYTES }
-                    .also { speaking.keys -= it.keys }
-            }
+            val finished =
+                synchronized(speaking) {
+                    speaking
+                        .filterValues { it.lastHeard.elapsedNow() > SILENCE || it.pcm.size() >= MAX_UTTERANCE_BYTES }
+                        .also { speaking.keys -= it.keys }
+                }
 
             for ((user, utterance) in finished) {
                 // shorter than this is a click or a cough, not speech
@@ -63,26 +66,48 @@ class DiscordVoice : AudioReceiveHandler, AudioSendHandler {
     }
 
     private val frames = ConcurrentLinkedQueue<ByteArray>()
-    private var nextFrame: ByteArray? = null
 
-    override fun canProvide(): Boolean {
-        nextFrame = frames.poll()
-        return nextFrame != null
+    @Volatile private var closed = false
+    private var onFrame: ((ByteArray) -> Unit)? = null
+
+    override fun canProvide() = frames.isNotEmpty()
+
+    // Keep the last frame queued until its avatar event has been handed off too.
+    @Synchronized
+    override fun provide20MsAudio(): ByteBuffer? {
+        val bytes = frames.peek() ?: return null
+        onFrame?.invoke(bytes)
+        return ByteBuffer.wrap(frames.remove())
     }
 
-    override fun provide20MsAudio(): ByteBuffer? = nextFrame?.let { ByteBuffer.wrap(it) }
+    @Synchronized
+    private fun clearFrames() {
+        frames.clear()
+        onFrame = null
+    }
+
+    fun close() {
+        closed = true
+        clearFrames()
+    }
 
     /**
      * Plays [speech] (48 kHz mono 16-bit little-endian PCM) as it arrives, and returns once it has all been
      * played. False when there was nothing to play. Cancelling stops the playback at once.
      */
-    suspend fun play(speech: Flow<ByteArray>): Boolean {
+    suspend fun play(
+        speech: Flow<ByteArray>,
+        observe: ((ByteArray) -> Unit)? = null,
+    ): Boolean {
+        if (closed) return false
+        onFrame = observe
         var played = false
 
         try {
             var pending = ByteArray(0)
 
             speech.collect { chunk ->
+                if (closed) return@collect
                 pending += chunk
 
                 val whole = pending.size / SPEECH_FRAME_BYTES * SPEECH_FRAME_BYTES
@@ -98,16 +123,19 @@ class DiscordVoice : AudioReceiveHandler, AudioSendHandler {
                 played = true
             }
 
-            while (frames.isNotEmpty()) delay(20.milliseconds)
+            while (!closed && frames.isNotEmpty()) delay(20.milliseconds)
         } finally {
-            frames.clear()
+            clearFrames()
         }
 
-        return played
+        return played && !closed
     }
 
     /** 20 ms of mono little-endian speech, as the stereo big-endian frame Discord takes. */
-    private fun toDiscordFrame(speech: ByteArray, start: Int): ByteArray {
+    private fun toDiscordFrame(
+        speech: ByteArray,
+        start: Int,
+    ): ByteArray {
         val frame = ByteArray(FRAME_BYTES)
 
         for (i in 0 until SPEECH_FRAME_BYTES / 2) {

@@ -3,6 +3,7 @@
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$/voice-trainer">
       <sourceFolder url="file://$MODULE_DIR$/voice-trainer/src" isTestSource="false" />
+      <excludeFolder url="file://$MODULE_DIR$/voice-trainer/.venv" />
     </content>
     <orderEntry type="sourceFolder" forTests="false" />
   </component>

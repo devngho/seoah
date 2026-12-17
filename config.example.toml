@@ -33,19 +33,23 @@ thinking_effort = "LOW"
 token = "[put your Discord bot token here]"
 # How long to wait for follow-up messages before replying to a typed message, in milliseconds.
 #debounceMs = 2500
+# Optional startup channel for avatar/live.py; omit to start with the avatar off.
+# [seoah avatar] selects a channel at runtime without editing this file.
+#avatarChannelId = 123456789012345678
 
 # Commands, typed as a message:
 #   [seoah off] / [seoah on]   stop / resume replying in that channel
 #   [seoah join]               join the voice channel whose chat this is, or the one you are in
 #   [seoah leave]              leave the voice channel
+#   [seoah avatar]             move the avatar feed here, or toggle it off here (use voice chat for speech)
 
 
 # Speech to text, for voice channels.
 [asr]
-# "gemini" (uses the key above), or "whisper" for a local whisper.cpp server.
+# "gemini" (uses the key above), "whisper", or "koasr" (see README for setup).
 provider = "gemini"
 
-# The rest of this section is for "whisper" only.
+# Both local providers accept url or [asr.server]. language and model are for Whisper.
 # A language code such as "ko", or "auto" to detect it. A fixed language is more reliable on short utterances.
 #language = "auto"
 # Where a whisper-server that is already running takes uploads. Ignored when [asr.server] is set.

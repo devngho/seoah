@@ -21,41 +21,42 @@ import org.koin.dsl.module
 import org.koin.mp.KoinPlatform
 import org.koin.plugin.module.dsl.single
 
-suspend fun main() = coroutineScope {
-    startKoin {
-        modules(
-            module {
-                single<TOMLConfigProvider>() bind ConfigProvider::class
-                single { DiscordActor(get(), get(), getAll<Tool>(), get(), get()) } bind Actor::class
+suspend fun main() =
+    coroutineScope {
+        startKoin {
+            modules(
+                module {
+                    single<TOMLConfigProvider>() bind ConfigProvider::class
+                    single { DiscordActor(get(), get(), getAll<Tool>(), get(), get()) } bind Actor::class
 
-                single<ASRProvider> {
-                    when (get<ConfigProvider>().config.asr.provider) {
-                        "gemini" -> GeminiASR(get())
-                        "whisper" -> WhisperASR(get())
-                        else -> error("Unknown ASR provider")
+                    single<ASRProvider> {
+                        when (get<ConfigProvider>().config.asr.provider) {
+                            "gemini" -> GeminiASR(get())
+                            "whisper", "koasr" -> WhisperASR(get())
+                            else -> error("Unknown ASR provider")
+                        }
                     }
-                }
-                single<TTSProvider> {
-                    when (get<ConfigProvider>().config.tts.provider) {
-                        "none" -> NoTTS()
-                        "cosyvoice-cpp" -> CosyVoiceTTS(get())
-                        else -> error("Unknown TTS provider")
+                    single<TTSProvider> {
+                        when (get<ConfigProvider>().config.tts.provider) {
+                            "none" -> NoTTS()
+                            "cosyvoice-cpp" -> CosyVoiceTTS(get())
+                            else -> error("Unknown TTS provider")
+                        }
                     }
-                }
 
-                single<StartGomokuGame>() bind Tool::class
+                    single<StartGomokuGame>() bind Tool::class
 
-                single<LMProvider> {
-                    when (get<ConfigProvider>().config.lmConfig.provider) {
-                        "gemini-ai-studio" -> GeminiAIS(get())
-                        else -> error("Unknown provider")
+                    single<LMProvider> {
+                        when (get<ConfigProvider>().config.lmConfig.provider) {
+                            "gemini-ai-studio" -> GeminiAIS(get())
+                            else -> error("Unknown provider")
+                        }
                     }
-                }
-            }
-        )
+                },
+            )
+        }
+
+        val actor: Actor = KoinPlatform.getKoin().get()
+
+        actor.run()
     }
-
-    val actor: Actor = KoinPlatform.getKoin().get()
-
-    actor.run()
-}

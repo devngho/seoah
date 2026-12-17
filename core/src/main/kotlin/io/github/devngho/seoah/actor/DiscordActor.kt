@@ -25,6 +25,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
@@ -44,6 +45,7 @@ import net.dv8tion.jda.api.utils.MemberCachePolicy
 import net.dv8tion.jda.api.utils.cache.CacheFlag
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -53,20 +55,34 @@ class DiscordActor(
     val lmProvider: LMProvider,
     val tools: List<Tool>,
     val asr: ASRProvider,
-    val tts: TTSProvider
-): Actor {
-    /** A message on its way into a session, and how long to wait for follow-ups before replying to it. */
-    private class Incoming(val message: UserMessage, val debounce: Duration)
+    val tts: TTSProvider,
+) : Actor {
+    /**
+     * A message on its way into a session, and how long to wait for follow-ups before replying to it.
+     * A [filler] ("응", "음") doesn't interrupt a reply in progress.
+     */
+    private class Incoming(
+        val message: UserMessage,
+        val debounce: Duration,
+        val filler: Boolean = false,
+    )
 
-    private class VoiceConnection(val channelId: Long, val voice: DiscordVoice, val listening: Job)
+    private class VoiceConnection(
+        val channelId: Long,
+        val voice: DiscordVoice,
+        val listening: Job,
+    )
 
     private val logger = KotlinLogging.logger {}
+    private val avatar by lazy { Avatar(configProvider.config.discord.avatarChannelId) }
 
     val jda by lazy {
         light(configProvider.config.discord.token, enableCoroutines = true) {
-            setActivity(configProvider.config.lmConfig.model.let {
-                Activity.customStatus(it)
-            })
+            setActivity(
+                configProvider.config.lmConfig.model.let {
+                    Activity.customStatus(it)
+                },
+            )
 
             intents += GatewayIntent.MESSAGE_CONTENT
 
@@ -88,46 +104,58 @@ class DiscordActor(
     /** By guild: Discord allows one voice connection per guild. */
     private val voiceConnections = ConcurrentHashMap<Long, VoiceConnection>()
 
-    override suspend fun run() = coroutineScope {
-        println("kawaii seoah-chan")
+    override suspend fun run() =
+        coroutineScope {
+            println("kawaii seoah-chan")
+            launch(Dispatchers.IO) { avatar.run() }
 
-        jda.listener<MessageReceivedEvent> { event ->
-            if (event.author.idLong == event.jda.selfUser.idLong) return@listener
+            jda.listener<MessageReceivedEvent> { event ->
+                if (event.author.idLong == event.jda.selfUser.idLong) return@listener
 
-            val channel = event.channel
+                val channel = event.channel
 
-            when (event.message.contentRaw) {
-                "[seoah off]" -> {
-                    logger.info { "Disabling seoah in channel ${channel.name} (${channel.id})" }
-                    disabledChannels += channel.idLong
-                    return@listener
+                when (event.message.contentRaw) {
+                    "[seoah off]" -> {
+                        logger.info { "Disabling seoah in channel ${channel.name} (${channel.id})" }
+                        disabledChannels += channel.idLong
+                        return@listener
+                    }
+
+                    "[seoah on]" -> {
+                        logger.info { "Enabling seoah in channel ${channel.name} (${channel.id})" }
+                        disabledChannels -= channel.idLong
+                        return@listener
+                    }
+
+                    "[seoah avatar]" -> {
+                        if (event.author.isBot || event.isWebhookMessage) return@listener
+                        val enabled = avatar.toggle(channel.idLong)
+                        channel.sendMessage(if (enabled) "`이 채널에서 아바타를 켰어요.`" else "`아바타를 껐어요.`").queue()
+                        return@listener
+                    }
+
+                    "[seoah join]" -> {
+                        joinVoice(event)
+                        return@listener
+                    }
+
+                    "[seoah leave]" -> {
+                        if (event.isFromGuild) leaveVoice(event.guild)
+                        return@listener
+                    }
                 }
-                "[seoah on]" -> {
-                    logger.info { "Enabling seoah in channel ${channel.name} (${channel.id})" }
-                    disabledChannels -= channel.idLong
-                    return@listener
-                }
-                "[seoah join]" -> {
-                    joinVoice(event)
-                    return@listener
-                }
-                "[seoah leave]" -> {
-                    if (event.isFromGuild) leaveVoice(event.guild)
-                    return@listener
-                }
+
+                if (channel.idLong in disabledChannels) return@listener
+
+                val message = event.message
+                val debounce = configProvider.config.discord.debounceMs.milliseconds
+
+                inbox(channel).send { Incoming(message.toUserMessage(), debounce) }
             }
 
-            if (channel.idLong in disabledChannels) return@listener
-
-            val message = event.message
-            val debounce = configProvider.config.discord.debounceMs.milliseconds
-
-            inbox(channel).send { Incoming(message.toUserMessage(), debounce) }
+            runInterruptible(Dispatchers.IO) { jda.awaitShutdown() }
+            coroutineContext.cancelChildren()
         }
-
-        runInterruptible(Dispatchers.IO) { jda.awaitShutdown() }
-        coroutineContext.cancelChildren()
-    }
 
     private fun CoroutineScope.inbox(channel: MessageChannel): SendChannel<suspend () -> Incoming?> =
         inboxes.computeIfAbsent(channel.idLong) { conversation(channel) }
@@ -136,45 +164,71 @@ class DiscordActor(
         val inbox = Channel<suspend () -> Incoming?>(Channel.UNLIMITED)
         val session = Session(lmProvider, tools)
 
-        launch {
-            // any new message cancels the running reply and restarts the debounce
-            inbox.consumeAsFlow().mapNotNull { it() }.collectLatest { incoming ->
-                session.receive(incoming.message)
-                delay(incoming.debounce)
+        val replying = AtomicBoolean(false)
 
-                try {
-                    reply(channel, session)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    logger.error(e) { "Failed to respond in ${channel.name} (${channel.id})" }
+        launch {
+            // Any new message cancels the running reply (after the sentence being said) and restarts the debounce,
+            // except a filler during a reply: it is only noted, and seoah keeps talking.
+            inbox
+                .consumeAsFlow()
+                .mapNotNull { it() }
+                .filter { incoming ->
+                    val noted = incoming.filler && replying.get()
+                    if (noted) session.receive(incoming.message)
+                    !noted
+                }.collectLatest { incoming ->
+                    session.receive(incoming.message)
+                    delay(incoming.debounce)
+
+                    try {
+                        replying.set(true)
+                        reply(channel, session)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.error(e) { "Failed to respond in ${channel.name} (${channel.id})" }
+                    } finally {
+                        replying.set(false)
+                    }
                 }
-            }
         }
 
         return inbox
     }
 
-    private suspend fun reply(channel: MessageChannel, session: Session) = coroutineScope {
-        val typing = launch {
-            while (true) {
-                channel.sendTyping().await()
-                delay(5.seconds)
+    private suspend fun reply(
+        channel: MessageChannel,
+        session: Session,
+    ) = coroutineScope {
+        val typing =
+            launch {
+                while (true) {
+                    channel.sendTyping().await()
+                    delay(5.seconds)
+                }
             }
-        }
 
         try {
             var sent = false
 
             session.respond(
-                onToolCall = { channel.sendMessage("`함수를 호출함: ${it.name} ${it.args}`").await() }
+                onToolCall = { channel.sendMessage("`함수를 호출함: ${it.name} ${it.args}`").await() },
             ) { sentence ->
                 // looked up per sentence: the bot may join or leave mid-reply
                 val voice = voiceConnections.values.find { it.channelId == channel.idLong }?.voice
 
                 // In voice the sentence is spoken first and written after: one cut off mid-speech is not
                 // delivered, so it isn't written. Elsewhere its audio is attached to the message, like the old bot.
-                val spoken = voice != null && speech(false) { voice.play(tts.synthesize(sentence)) }
+                val cue = avatar.prepare(channel.idLong, sentence)
+                val spoken =
+                    voice != null &&
+                        speech(false) {
+                            try {
+                                voice.play(tts.synthesize(sentence), cue?.let { it::audio })
+                            } finally {
+                                cue?.stop()
+                            }
+                        }
                 val recording = if (voice == null) speech(null) { record(sentence) } else null
 
                 // pause before sending, not after: cancelling the pause must not lose a sentence that was sent
@@ -188,6 +242,7 @@ class DiscordActor(
                     }
                     message.await()
                 }
+                if (!spoken) cue?.textDelivered()
                 sent = true
             }
         } finally {
@@ -196,7 +251,10 @@ class DiscordActor(
     }
 
     /** Runs a TTS step. A reply must not fail because its speech did, so errors fall back to [fallback]. */
-    private suspend fun <T> speech(fallback: T, block: suspend () -> T): T =
+    private suspend fun <T> speech(
+        fallback: T,
+        block: suspend () -> T,
+    ): T =
         try {
             block()
         } catch (e: CancellationException) {
@@ -229,11 +287,12 @@ class DiscordActor(
         leaveVoice(guild)
 
         val voice = DiscordVoice()
-        val listening = launch {
-            voice.utterances { user, pcm ->
-                if (chat.idLong !in disabledChannels) inbox(chat).send { transcribe(user, pcm) }
+        val listening =
+            launch {
+                voice.utterances { user, pcm ->
+                    if (chat.idLong !in disabledChannels) inbox(chat).send { transcribe(user, pcm, chat) }
+                }
             }
-        }
 
         logger.info { "Joining voice channel ${audioChannel.name} (${audioChannel.id})" }
         voiceConnections[guild.idLong] = VoiceConnection(audioChannel.idLong, voice, listening)
@@ -248,6 +307,7 @@ class DiscordActor(
         val connection = voiceConnections.remove(guild.idLong) ?: return
 
         logger.info { "Leaving voice channel ${connection.channelId}" }
+        connection.voice.close()
         connection.listening.cancel()
         guild.audioManager.apply {
             closeAudioConnection()
@@ -256,12 +316,24 @@ class DiscordActor(
         }
     }
 
-    /** Speech needs no debounce: the silence that ended the utterance was the wait. */
-    private suspend fun transcribe(user: User, pcm: ByteArray): Incoming? =
+    /**
+     * Speech needs no debounce: the silence that ended the utterance was the wait.
+     * What was heard is also written to [chat], so people can see what seoah understood.
+     */
+    private suspend fun transcribe(
+        user: User,
+        pcm: ByteArray,
+        chat: MessageChannel,
+    ): Incoming? =
         try {
             userIds[user.name] = user.idLong
-            asr.transcribe(pcm).takeIf { it.isNotBlank() }
-                ?.let { Incoming(UserMessage("${user.name} said: $it"), Duration.ZERO) }
+            asr
+                .transcribe(pcm)
+                .takeIf { it.isNotBlank() }
+                ?.also { text ->
+                    // the bot's own messages are ignored by the listener, so this is not read back as input
+                    chat.sendMessage("🎤 **${user.effectiveName}**: $text").setAllowedMentions(emptySet()).queue()
+                }?.let { Incoming(UserMessage("${user.name} said: $it"), Duration.ZERO, isFiller(it)) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -270,21 +342,22 @@ class DiscordActor(
         }
 
     private suspend fun Message.toUserMessage(): UserMessage {
-        val files = attachments
-            .filter { it.contentType != null && it.size <= MAX_ATTACHMENT_BYTES }
-            .filter { it.isImage || it.contentType!!.startsWith("audio/") }
-            .mapNotNull { file ->
-                try {
-                    val stream = file.proxy.download().await()
-                    // without parameters: Discord may send e.g. "audio/ogg; codecs=opus"
-                    Attachment(file.contentType!!.substringBefore(';'), withContext(Dispatchers.IO) { stream.use { it.readBytes() } })
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    logger.warn(e) { "Failed to download ${file.fileName}" }
-                    null
+        val files =
+            attachments
+                .filter { it.contentType != null && it.size <= MAX_ATTACHMENT_BYTES }
+                .filter { it.isImage || it.contentType!!.startsWith("audio/") }
+                .mapNotNull { file ->
+                    try {
+                        val stream = file.proxy.download().await()
+                        // without parameters: Discord may send e.g. "audio/ogg; codecs=opus"
+                        Attachment(file.contentType!!.substringBefore(';'), withContext(Dispatchers.IO) { stream.use { it.readBytes() } })
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.warn(e) { "Failed to download ${file.fileName}" }
+                        null
+                    }
                 }
-            }
 
         (mentions.users + author + listOfNotNull(referencedMessage?.author)).forEach { userIds[it.name] = it.idLong }
 
@@ -295,8 +368,11 @@ class DiscordActor(
     private fun Message.replyNote(): String {
         val replied = referencedMessage ?: return ""
         val quote = replied.contentWithNames().take(MAX_QUOTE_LENGTH)
-        return if (quote.isEmpty()) " (replying to ${replied.author.name})"
-        else " (replying to ${replied.author.name}: \"$quote\")"
+        return if (quote.isEmpty()) {
+            " (replying to ${replied.author.name})"
+        } else {
+            " (replying to ${replied.author.name}: \"$quote\")"
+        }
     }
 
     /** The message's text, with mentions written by the same username its author goes by in "said". */
@@ -310,11 +386,12 @@ class DiscordActor(
     }
 
     /** Turns @username back into a real mention, for the users seen so far. */
-    private fun String.withMentions(): String = MENTION.replace(this) { match ->
-        val written = match.groupValues[1]
-        val name = written.trimEnd('.') // a sentence may end right after the name
-        userIds[name]?.let { "<@$it>${written.removePrefix(name)}" } ?: match.value
-    }
+    private fun String.withMentions(): String =
+        MENTION.replace(this) { match ->
+            val written = match.groupValues[1]
+            val name = written.trimEnd('.') // a sentence may end right after the name
+            userIds[name]?.let { "<@$it>${written.removePrefix(name)}" } ?: match.value
+        }
 
     companion object {
         private val MENTION = Regex("@([A-Za-z0-9_.]+)")

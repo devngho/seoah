@@ -3,6 +3,7 @@ package io.github.devngho.seoah.session
 import io.github.devngho.seoah.lm.LMChunk
 import io.github.devngho.seoah.lm.LMProvider
 import io.github.devngho.seoah.tool.Tool
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -18,6 +19,9 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
+/** Ends a reply the user cut off. */
+const val INTERRUPTED = " —"
+
 class Session(private val lm: LMProvider, private val tools: List<Tool> = emptyList()) {
     private val _history = MutableStateFlow<List<SessionItem>>(emptyList())
     val history: StateFlow<List<SessionItem>> = _history.asStateFlow()
@@ -28,7 +32,9 @@ class Session(private val lm: LMProvider, private val tools: List<Tool> = emptyL
      * Generates the next reply and hands it to [send] sentence by sentence, running any tools the model calls
      * ([onToolCall] is told before each one runs).
      *
-     * Cancelling the caller interrupts generation; only sentences [send] returned from are committed.
+     * Cancelling the caller interrupts generation, but not a sentence already being sent: that one is finished
+     * first, so speech never stops mid-sentence. Only sentences [send] returned from are committed, and an
+     * interrupted reply ends with [INTERRUPTED] so the model knows the rest was never said.
      * Tool calls are the exception: once the model has asked for them, they run to completion first.
      */
     suspend fun respond(onToolCall: suspend (ModelPart.ToolCall) -> Unit = {}, send: suspend (String) -> Unit) {
@@ -68,12 +74,15 @@ class Session(private val lm: LMProvider, private val tools: List<Tool> = emptyL
                 .sentences()
                 .buffer() // generation keeps going while delivery is slow
                 .collect { sentence ->
-                    sentence.trim().takeIf { it.isNotEmpty() }?.let { send(it) }
+                    sentence.trim().takeIf { it.isNotEmpty() }?.let { withContext(NonCancellable) { send(it) } }
                     delivered.append(sentence)
                 }
         } catch (e: Throwable) {
             // Signatures and tool calls are dropped: they belong to a step the users never fully saw.
-            if (delivered.isNotBlank()) commit(anchor, listOf(ModelMessage(listOf(ModelPart.Text(delivered.toString().trim())))))
+            if (delivered.isNotBlank()) {
+                val text = delivered.toString().trim() + if (e is CancellationException) INTERRUPTED else ""
+                commit(anchor, listOf(ModelMessage(listOf(ModelPart.Text(text)))))
+            }
             throw e
         }
 
