@@ -27,6 +27,10 @@ export interface GameState {
   /** 응답 시점의 남은 시간(ms). 시간 판정은 서버가 한다. */
   blackTimeMs: number;
   whiteTimeMs: number;
+  /** false in a game without a clock, whose times are then 0. */
+  timed?: boolean;
+  /** In seoah's game (the featured one): the color the page's visitor plays. */
+  humanColor?: Stone;
 }
 
 export interface BestMoveResult extends GameState {
@@ -53,6 +57,13 @@ export async function createGame(options?: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(options ?? {}),
   });
+  return handleResponse<GameState>(res);
+}
+
+/** The game seoah started last, or null before she has started one. */
+export async function getFeaturedGame(): Promise<GameState | null> {
+  const res = await fetch(`${location.origin}/api/featured`);
+  if (res.status === 404) return null;
   return handleResponse<GameState>(res);
 }
 

@@ -12,7 +12,6 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotEquals
 
 /** Stands in for a model server: `--host <host> --port <port> [--load-ms <n>] [--api-key <key>]`. */
 fun main(args: Array<String>) {
@@ -57,7 +56,7 @@ class LocalServerTest {
     }
 
     @Test
-    fun `restarts a server that died`(): Unit = runBlocking {
+    fun `restarts a server that died, at the same address`(): Unit = runBlocking {
         val server = LocalServer(fakeServer(), "/ready")
         val first = server.url()
 
@@ -65,7 +64,8 @@ class LocalServerTest {
         Thread.sleep(500)
         val second = server.url()
 
-        assertNotEquals(first, second)
+        // whatever was told the address (e.g. the gomoku page's proxy) keeps working
+        assertEquals(first, second)
         assertEquals("key=null", get("$second/ready"))
         runCatching { get("$second/exit") }
     }

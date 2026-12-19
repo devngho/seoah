@@ -25,7 +25,7 @@ import {
   type Stone as ApiStone,
 } from "../game/api";
 
-type Move = { row: number; col: number; color: Stone };
+export type Move = { row: number; col: number; color: Stone };
 type GameMode = "black" | "white" | "ai-vs-ai" | null;
 
 const DEFAULT_RENJU: RenjuConfig = {
@@ -35,13 +35,13 @@ const DEFAULT_RENJU: RenjuConfig = {
   forbidOverline: true,
 };
 
-function fromApiStone(v: ApiStone): Stone {
+export function fromApiStone(v: ApiStone): Stone {
   if (v === 1) return "black";
   if (v === 2) return "white";
   return null;
 }
 
-function fromApiBoard(board: ApiStone[][]): Board {
+export function fromApiBoard(board: ApiStone[][]): Board {
   return board.map((row) => row.map(fromApiStone));
 }
 
@@ -379,7 +379,7 @@ function TurnBar(props: {
   );
 }
 
-function PlayerClock(props: {
+export function PlayerClock(props: {
   color: "black" | "white";
   ms: number;
   active: boolean;
@@ -399,7 +399,7 @@ function PlayerClock(props: {
   );
 }
 
-function BoardView(props: {
+export function BoardView(props: {
   board: Board;
   onCellClick: (row: number, col: number) => void;
   lastMove?: { row: number; col: number } | null;
@@ -452,7 +452,7 @@ function BoardView(props: {
   );
 }
 
-function ReplayView(props: { history: Move[]; onExit: () => void }) {
+export function ReplayView(props: { history: Move[]; onExit: () => void }) {
   const [step, setStep] = createSignal(props.history.length);
 
   const board = createMemo<Board>(() => {

@@ -3,6 +3,7 @@ package io.github.devngho.seoah.actor
 import io.github.devngho.seoah.audio.TTSProvider
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import net.dv8tion.jda.api.audio.AudioReceiveHandler
 import net.dv8tion.jda.api.audio.AudioSendHandler
 import net.dv8tion.jda.api.audio.UserAudio
@@ -98,31 +99,23 @@ class DiscordVoice :
     suspend fun play(
         speech: Flow<ByteArray>,
         observe: ((ByteArray) -> Unit)? = null,
+    ): Boolean = playFrames(speechFrames(speech), observe)
+
+    internal suspend fun playFrames(
+        playback: Flow<ByteArray>,
+        observe: ((ByteArray) -> Unit)? = null,
     ): Boolean {
         if (closed) return false
         onFrame = observe
         var played = false
 
         try {
-            var pending = ByteArray(0)
-
-            speech.collect { chunk ->
-                if (closed) return@collect
-                pending += chunk
-
-                val whole = pending.size / SPEECH_FRAME_BYTES * SPEECH_FRAME_BYTES
-                for (start in 0 until whole step SPEECH_FRAME_BYTES) frames += toDiscordFrame(pending, start)
-                if (whole > 0) played = true
-
-                pending = pending.copyOfRange(whole, pending.size)
+            playback.collect { frame ->
+                if (!closed) {
+                    frames += frame
+                    played = true
+                }
             }
-
-            // the last frame is padded with silence
-            if (pending.isNotEmpty()) {
-                frames += toDiscordFrame(pending.copyOf(SPEECH_FRAME_BYTES), 0)
-                played = true
-            }
-
             while (!closed && frames.isNotEmpty()) delay(20.milliseconds)
         } finally {
             clearFrames()
@@ -131,27 +124,42 @@ class DiscordVoice :
         return played && !closed
     }
 
-    /** 20 ms of mono little-endian speech, as the stereo big-endian frame Discord takes. */
-    private fun toDiscordFrame(
-        speech: ByteArray,
-        start: Int,
-    ): ByteArray {
-        val frame = ByteArray(FRAME_BYTES)
+    companion object {
+        /** Shared 20 ms stereo s16be frames for JDA, the avatar and PipeWire. */
+        internal fun speechFrames(speech: Flow<ByteArray>): Flow<ByteArray> =
+            flow {
+                val mono = ByteArray(SPEECH_FRAME_BYTES)
+                var used = 0
+                speech.collect { chunk ->
+                    var offset = 0
+                    while (offset < chunk.size) {
+                        val count = minOf(chunk.size - offset, mono.size - used)
+                        chunk.copyInto(mono, used, offset, offset + count)
+                        used += count
+                        offset += count
+                        if (used == mono.size) {
+                            emit(stereo(mono))
+                            used = 0
+                        }
+                    }
+                }
+                if (used > 0) {
+                    mono.fill(0, used)
+                    emit(stereo(mono))
+                }
+            }
 
-        for (i in 0 until SPEECH_FRAME_BYTES / 2) {
-            val low = speech[start + i * 2]
-            val high = speech[start + i * 2 + 1]
-
-            frame[i * 4] = high
-            frame[i * 4 + 1] = low
-            frame[i * 4 + 2] = high
-            frame[i * 4 + 3] = low
+        private fun stereo(mono: ByteArray): ByteArray {
+            val frame = ByteArray(FRAME_BYTES)
+            for (i in mono.indices step 2) {
+                frame[i * 2] = mono[i + 1]
+                frame[i * 2 + 1] = mono[i]
+                frame[i * 2 + 2] = mono[i + 1]
+                frame[i * 2 + 3] = mono[i]
+            }
+            return frame
         }
 
-        return frame
-    }
-
-    companion object {
         private const val BYTES_PER_SECOND = 48_000 * 2 * 2
         private const val FRAME_BYTES = BYTES_PER_SECOND / 50
         private const val SPEECH_FRAME_BYTES = TTSProvider.SAMPLE_RATE * 2 / 50

@@ -36,6 +36,8 @@ token = "[put your Discord bot token here]"
 # Optional startup channel for avatar/live.py; omit to start with the avatar off.
 # [seoah avatar] selects a channel at runtime without editing this file.
 #avatarChannelId = 123456789012345678
+# Launch the bridge with the bot, relative to the repo root. Omit for manual startup.
+#avatarCommand = ["voice-trainer/.venv/bin/python", "-u", "-B", "avatar/live.py"]
 
 # Commands, typed as a message:
 #   [seoah off] / [seoah on]   stop / resume replying in that channel
@@ -44,9 +46,31 @@ token = "[put your Discord bot token here]"
 #   [seoah avatar]             move the avatar feed here, or toggle it off here (use voice chat for speech)
 
 
+[broadcast]
+# Only this Discord channel's replies go directly to the local PipeWire sink.
+# Start it with `bash broadcast/audio.sh up` before enabling. See broadcast/README.md.
+enabled = false
+#channelId = 123456789012345678
+sink = "seoah_obs"
+# Also speak in Discord when joined to that channel (do not capture Discord twice).
+mirrorDiscord = false
+
+[director]
+# In the broadcast channel: [seoah auto start] / [seoah auto stop] (Manage Channel).
+# Starts paused. Idle time starts after speech ends. Three turns per topic.
+idleSeconds = 20
+maxTurns = 9
+topics = ["게임할 때 나오는 버릇", "오목에서 한 수 무르기", "야식 취향"]
+
+[chzzk]
+# Authenticated channel's chat -> Gemini -> broadcast audio. See broadcast/README.md.
+enabled = false
+batchMs = 3000
+maxMessages = 20
+
 # Speech to text, for voice channels.
 [asr]
-# "gemini" (uses the key above), "whisper", or "koasr" (see README for setup).
+# "none" disables transcription. Otherwise: "gemini", "whisper", or "koasr".
 provider = "gemini"
 
 # Both local providers accept url or [asr.server]. language and model are for Whisper.
@@ -86,3 +110,33 @@ provider = "none"
 #workingDir = "~/cosyvoice.cpp"
 #command = ["build/bin/cosyvoice-server", "--api", "--model", "/path/to/model-q8.gguf", "--voice-prompt", "seoah=/path/to/prompt.gguf", "--served-model-name", "seoah-v3", "--backend", "Vulkan0"]
 #startupTimeoutSeconds = 120
+
+
+# Gomoku: seoah plays through gomoku-engine, choosing among the moves it suggests.
+[gomoku]
+# How many moves the engine suggests for seoah to choose from.
+candidates = 5
+# seoah's games' clock: seconds each side starts with, and seconds added after each move.
+# initialSeconds = 0 plays without a clock. Games started on the web UI's own pages keep their usual clock.
+initialSeconds = 120
+incrementSeconds = 5
+# Where an engine that is already running listens (`go run ./cmd/api` in gomoku-engine serves on port 8090).
+# Ignored when [gomoku.server] is set.
+#url = "http://127.0.0.1:8090"
+
+# Have the bot start the engine itself when it starts, on a port it picks. It adds --host and --port.
+# Paths are relative to core/, where the bot runs. A built binary (`go build -o gomoku-api ./cmd/api`) starts
+# faster than `go run`, which compiles first.
+#[gomoku.server]
+#workingDir = "../gomoku-engine"
+#command = ["go", "run", "./cmd/api"]
+#startupTimeoutSeconds = 120
+
+# Have the bot also start the web UI (gomoku, `yarn install` there first), pointed at the engine above.
+# Its page /seoah always shows seoah's latest game, and the visitor plays it by clicking; their moves reach seoah.
+# Keep a fixed port so the address stays the same; host "0.0.0.0" lets other machines open it.
+#[gomoku.web]
+#workingDir = "../gomoku"
+#command = ["yarn", "dev"]
+#port = 5173
+#host = "0.0.0.0"

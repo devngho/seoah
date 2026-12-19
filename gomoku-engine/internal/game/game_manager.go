@@ -35,6 +35,7 @@ const (
 	jobPlaceMove
 	jobBestMove
 	jobSearchDone
+	jobGetFeatured
 )
 
 type job struct {
@@ -46,6 +47,12 @@ type job struct {
 	maxNodes int64
 	row, col int
 	place    bool
+	// jobCreateGame: 시계 설정 (nil이면 기본값)
+	timeControl *TimeControlDTO
+	// jobCreateGame: 0이 아니면 대표 게임으로 만들고, 웹 페이지 방문자가 이 색을 둔다
+	featuredHuman board.Stone
+	// jobBestMove: 0보다 크면 루트를 정확히 탐색해 후보를 이만큼 돌려준다
+	candidates int
 
 	search *searchResult // jobSearchDone 전용
 
@@ -55,6 +62,8 @@ type job struct {
 // searchResult: 탐색 goroutine이 워커에게 돌려주는 결과.
 type searchResult struct {
 	y, x, score int
+	candidates  []engine.Candidate
+	depth       int
 }
 
 type jobResult struct {
@@ -63,6 +72,8 @@ type jobResult struct {
 	bestX       int
 	bestScore   int
 	hasBestMove bool
+	candidates  []engine.Candidate
+	depth       int
 	err         error
 }
 
@@ -81,8 +92,10 @@ type GameSession struct {
 	Winner             board.Stone
 	CreatedAt          time.Time
 	Clock              Clock
-	searching          bool // 엔진이 탐색 중
-	placing            bool // 탐색 중이며 결과를 실제로 착수할 예정
+	// HumanColor: 대표 게임에서 웹 페이지 방문자가 두는 색 (아니면 Empty)
+	HumanColor board.Stone
+	searching  bool // 엔진이 탐색 중
+	placing    bool // 탐색 중이며 결과를 실제로 착수할 예정
 }
 
 type GameStateDTO struct {
@@ -95,11 +108,17 @@ type GameStateDTO struct {
 	ForbiddenMoves [][2]int     `json:"forbiddenMoves"`
 	BlackTimeMs    int64        `json:"blackTimeMs"`
 	WhiteTimeMs    int64        `json:"whiteTimeMs"`
+	// 시계 없는 게임이면 false이고, 남은 시간은 0으로 내려간다.
+	Timed bool `json:"timed"`
+	// 대표 게임에서 웹 페이지 방문자가 두는 색
+	HumanColor int `json:"humanColor,omitempty"`
 }
 
 type GameManager struct {
 	games map[string]*GameSession
 	queue chan job
+	// 가장 최근에 만든 대표 게임. 웹의 고정 페이지(/seoah)가 이 게임을 보여 준다.
+	featuredID string
 }
 
 func (m *GameManager) run() {
@@ -120,6 +139,13 @@ func (m *GameManager) process(j job) {
 		m.processBestMove(j)
 	case jobSearchDone:
 		m.processSearchDone(j)
+	case jobGetFeatured:
+		if m.featuredID == "" {
+			j.resp <- jobResult{err: fmt.Errorf("대표 게임이 없습니다")}
+			return
+		}
+		j.gameID = m.featuredID
+		m.processGetState(j)
 	}
 }
 
@@ -148,9 +174,13 @@ func (m *GameManager) processCreateGame(j job) {
 		transpositionTable: engine.NewTranspositionTable(0),
 		Status:             StatusPlaying,
 		CreatedAt:          time.Now(),
-		Clock:              newClock(time.Now()),
+		Clock:              j.timeControl.toClock(time.Now()),
+		HumanColor:         j.featuredHuman,
 	}
 	m.games[g.ID] = g
+	if j.featuredHuman != board.Empty {
+		m.featuredID = g.ID
+	}
 	j.resp <- jobResult{state: g.toDTO()}
 }
 
@@ -226,7 +256,12 @@ func (m *GameManager) processBestMove(j job) {
 	eng := engine.NewEngineWithTranspositionTable(g.Config, g.Depth, g.transpositionTable)
 	eng.SetSoftmaxTopP(g.Softmax)
 	eng.MaxNodes = g.MaxNodes
-	eng.Deadline = now.Add(thinkingBudget(g.timeLeft(g.Turn, now), g.Clock.increment))
+	budget := g.searchBudget(now)
+	if j.candidates > 0 {
+		budget = min(budget, config.CandidateThinkingSeconds*time.Second)
+	}
+	eng.Deadline = now.Add(budget)
+	eng.ExactRoot = j.candidates > 0
 
 	g.searching = true
 	g.placing = j.place
@@ -238,6 +273,9 @@ func (m *GameManager) processBestMove(j job) {
 		done := j
 		done.kind = jobSearchDone
 		done.search = &searchResult{y: y, x: x, score: score}
+		if j.candidates > 0 {
+			done.search.candidates, done.search.depth = eng.Candidates(j.candidates)
+		}
 		m.queue <- done
 	}()
 }
@@ -267,17 +305,18 @@ func (m *GameManager) processSearchDone(j job) {
 		return
 	}
 
-	if !j.place {
-		// place=false: 실제로 두지 않고 추천 좌표만 응답
-		j.resp <- jobResult{state: g.toDTO(), bestY: y, bestX: x, bestScore: score, hasBestMove: true}
-		return
-	}
+	result := jobResult{bestY: y, bestX: x, bestScore: score, hasBestMove: true,
+		candidates: j.search.candidates, depth: j.search.depth}
 
-	if err := applyMove(g, y, x, g.Turn); err != nil {
-		j.resp <- jobResult{err: err}
-		return
+	if j.place {
+		if err := applyMove(g, y, x, g.Turn); err != nil {
+			j.resp <- jobResult{err: err}
+			return
+		}
 	}
-	j.resp <- jobResult{state: g.toDTO(), bestY: y, bestX: x, bestScore: score, hasBestMove: true}
+	// place=false: 실제로 두지 않고 추천 좌표만 응답
+	result.state = g.toDTO()
+	j.resp <- result
 }
 
 // applyMove: 검증(범위/중복/금수/게임 종료 여부) 후 실제로 착수하고,
@@ -334,8 +373,16 @@ func (m *GameManager) submit(j job) jobResult {
 
 // CreateGame: 새 게임을 만들고 초기 상태를 돌려준다.
 // 설정값을 주지 않으면 해당 설정을 기본값으로 설정
-func (m *GameManager) CreateGame(cfg *renju.RenjuConfig, softmax engine.SoftmaxTopPConfig, depth int, maxNodes int64) (GameStateDTO, error) {
-	res := m.submit(job{kind: jobCreateGame, renjuCfg: cfg, softmax: softmax, depth: depth, maxNodes: maxNodes})
+// timeControl이 nil이면 기본 시계, initialSeconds가 0 이하면 시계 없는 게임.
+// featuredHuman이 흑(1)이나 백(2)이면 대표 게임이 되고, 웹 페이지 방문자가 그 색을 둔다.
+func (m *GameManager) CreateGame(cfg *renju.RenjuConfig, softmax engine.SoftmaxTopPConfig, depth int, maxNodes int64, timeControl *TimeControlDTO, featuredHuman board.Stone) (GameStateDTO, error) {
+	res := m.submit(job{kind: jobCreateGame, renjuCfg: cfg, softmax: softmax, depth: depth, maxNodes: maxNodes, timeControl: timeControl, featuredHuman: featuredHuman})
+	return res.state, res.err
+}
+
+// GetFeatured: 가장 최근 대표 게임의 상태.
+func (m *GameManager) GetFeatured() (GameStateDTO, error) {
+	res := m.submit(job{kind: jobGetFeatured})
 	return res.state, res.err
 }
 
@@ -352,8 +399,10 @@ func (m *GameManager) PlaceMove(gameID string, row, col int) (GameStateDTO, erro
 }
 
 // BestMove: 최선수 계산. place=true면 서버가 실제로 착수까지 한다.
-func (m *GameManager) BestMove(gameID string, place bool) (BestMoveDTO, error) {
-	res := m.submit(job{kind: jobBestMove, gameID: gameID, place: place})
+// candidates > 0이면 루트를 정확히 탐색해 점수 높은 후보를 최대 그만큼 함께 돌려준다
+// (같은 시간에 탐색 depth는 더 얕아진다).
+func (m *GameManager) BestMove(gameID string, place bool, candidates int) (BestMoveDTO, error) {
+	res := m.submit(job{kind: jobBestMove, gameID: gameID, place: place, candidates: candidates})
 	if res.err != nil {
 		return BestMoveDTO{}, res.err
 	}
@@ -361,7 +410,26 @@ func (m *GameManager) BestMove(gameID string, place bool) (BestMoveDTO, error) {
 	if res.hasBestMove {
 		out.Move = &MoveDTO{Y: res.bestY, X: res.bestX, Score: res.bestScore}
 	}
+	if candidates > 0 {
+		out.Candidates = make([]CandidateDTO, len(res.candidates))
+		for i, c := range res.candidates {
+			out.Candidates[i] = CandidateDTO{Y: c.Y, X: c.X, Score: c.Score, Mate: mateOf(c.Score)}
+		}
+		out.Depth = res.depth
+	}
 	return out, nil
+}
+
+// mateOf: 승패 확정 점수면 "win" 또는 "loss", 아니면 빈 문자열.
+func mateOf(score int) string {
+	switch {
+	case !engine.IsMateScore(score):
+		return ""
+	case score > 0:
+		return "win"
+	default:
+		return "loss"
+	}
 }
 
 func newGameID() string {
@@ -439,6 +507,8 @@ func (g *GameSession) toDTO() GameStateDTO {
 		ForbiddenMoves: forbidden,
 		BlackTimeMs:    g.timeLeft(board.Black, now).Milliseconds(),
 		WhiteTimeMs:    g.timeLeft(board.White, now).Milliseconds(),
+		Timed:          !g.Clock.untimed,
+		HumanColor:     int(g.HumanColor),
 	}
 }
 
@@ -499,6 +569,32 @@ type ErrorDTO struct {
 type BestMoveDTO struct {
 	GameStateDTO
 	Move *MoveDTO `json:"move,omitempty"`
+	// candidates를 요청했을 때만: 점수 높은 순의 후보와, 그 점수를 낸 탐색 depth
+	Candidates []CandidateDTO `json:"candidates,omitempty"`
+	Depth      int            `json:"depth,omitempty"`
+}
+
+// CandidateDTO: 후보 수 하나. Score는 둘 차례인 쪽 관점이고,
+// Mate는 승패가 확정됐으면 "win"/"loss"다.
+type CandidateDTO struct {
+	Y     int    `json:"y"`
+	X     int    `json:"x"`
+	Score int    `json:"score"`
+	Mate  string `json:"mate,omitempty"`
+}
+
+// TimeControlDTO: 게임 생성 시 시계 설정. InitialSeconds가 0 이하면 시계 없는 게임이다
+// (시간패가 없고, 엔진은 수마다 UntimedThinkingSeconds까지 생각한다).
+type TimeControlDTO struct {
+	InitialSeconds   int `json:"initialSeconds"`
+	IncrementSeconds int `json:"incrementSeconds"`
+}
+
+func (d *TimeControlDTO) toClock(now time.Time) Clock {
+	if d == nil {
+		return newClock(now)
+	}
+	return newClockWith(now, time.Duration(d.InitialSeconds)*time.Second, time.Duration(d.IncrementSeconds)*time.Second)
 }
 
 type MoveDTO struct {

@@ -12,9 +12,11 @@ import io.github.devngho.seoah.lm.LMProvider
 import io.github.devngho.seoah.session.Attachment
 import io.github.devngho.seoah.session.Session
 import io.github.devngho.seoah.session.UserMessage
+import io.github.devngho.seoah.tool.Conversation
 import io.github.devngho.seoah.tool.Tool
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,6 +33,7 @@ import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import net.dv8tion.jda.api.Permission
 import net.dv8tion.jda.api.audio.AudioModuleConfig
 import net.dv8tion.jda.api.entities.Activity
 import net.dv8tion.jda.api.entities.Guild
@@ -45,7 +48,6 @@ import net.dv8tion.jda.api.utils.MemberCachePolicy
 import net.dv8tion.jda.api.utils.cache.CacheFlag
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -65,6 +67,8 @@ class DiscordActor(
         val message: UserMessage,
         val debounce: Duration,
         val filler: Boolean = false,
+        /** Completed once the message was answered, noted, or folded into a later reply. */
+        val handled: CompletableDeferred<Unit>? = null,
     )
 
     private class VoiceConnection(
@@ -75,6 +79,13 @@ class DiscordActor(
 
     private val logger = KotlinLogging.logger {}
     private val avatar by lazy { Avatar(configProvider.config.discord.avatarChannelId) }
+    private val director by lazy { BroadcastDirector(configProvider.config.director) }
+
+    /** By channel: speech runs apart from the replies that queue it (see [Speaker]). */
+    private val speakers = ConcurrentHashMap<Long, Speaker>()
+
+    /** The channels where seoah is generating a reply right now. */
+    private val replying = ConcurrentHashMap.newKeySet<Long>()
 
     val jda by lazy {
         light(configProvider.config.discord.token, enableCoroutines = true) {
@@ -108,16 +119,55 @@ class DiscordActor(
         coroutineScope {
             println("kawaii seoah-chan")
             launch(Dispatchers.IO) { avatar.run() }
+            val command = configProvider.config.discord.avatarCommand
+            if (command.isNotEmpty()) launch(Dispatchers.IO) { avatar.runBridge(command) }
 
             jda.listener<MessageReceivedEvent> { event ->
                 if (event.author.idLong == event.jda.selfUser.idLong) return@listener
 
                 val channel = event.channel
+                val broadcast = configProvider.config.broadcast.selects(channel.idLong)
 
                 when (event.message.contentRaw) {
+                    "[seoah auto start]", "[seoah auto stop]", "[seoah auto status]" -> {
+                        if (!broadcast || event.author.isBot || event.isWebhookMessage || !event.isFromGuild) return@listener
+                        if (event.member?.hasPermission(event.guildChannel, Permission.MANAGE_CHANNEL) != true) return@listener
+                        val status =
+                            when (event.message.contentRaw) {
+                                "[seoah auto stop]" -> {
+                                    director.stop()
+                                    "자율 진행을 중지했어요."
+                                }
+
+                                "[seoah auto start]" -> {
+                                    when {
+                                        channel.idLong in disabledChannels -> {
+                                            "먼저 [seoah on]으로 켜 주세요."
+                                        }
+
+                                        configProvider.config.tts.provider == "none" -> {
+                                            "먼저 TTS를 설정해 주세요."
+                                        }
+
+                                        else -> {
+                                            this@coroutineScope.inbox(channel)
+                                            if (director.start()) "자율 진행을 시작해요." else "이미 자율 진행 중이에요."
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    if (director.running) "자율 진행 중이에요." else "자율 진행 대기 중이에요."
+                                }
+                            }
+                        channel.sendMessage("`$status`").queue()
+                        return@listener
+                    }
+
                     "[seoah off]" -> {
                         logger.info { "Disabling seoah in channel ${channel.name} (${channel.id})" }
                         disabledChannels += channel.idLong
+                        if (broadcast) director.stop()
                         return@listener
                     }
 
@@ -147,15 +197,46 @@ class DiscordActor(
 
                 if (channel.idLong in disabledChannels) return@listener
 
+                if (broadcast) director.activity()
                 val message = event.message
                 val debounce = configProvider.config.discord.debounceMs.milliseconds
 
                 inbox(channel).send { Incoming(message.toUserMessage(), debounce) }
             }
 
+            if (configProvider.config.chzzk.enabled) launch { chzzk(this@coroutineScope) }
             runInterruptible(Dispatchers.IO) { jda.awaitShutdown() }
             coroutineContext.cancelChildren()
         }
+
+    /**
+     * Viewer chat joins the broadcast channel's conversation, so seoah has one memory on air: what happens in a
+     * game there, she also knows when viewers talk about it. A batch waits until she is between replies (said ones
+     * included), so chat never cuts one short and she reacts to no more chat than she can say.
+     */
+    private suspend fun chzzk(scope: CoroutineScope) {
+        val config = configProvider.config
+        val output = config.broadcast
+        if (!output.enabled || config.tts.provider == "none") {
+            logger.warn { "CHZZK requires broadcast output and TTS" }
+            return
+        }
+        runInterruptible(Dispatchers.IO) { jda.awaitReady() }
+        val channel =
+            jda.getChannelById(MessageChannel::class.java, output.channelId) ?: run {
+                logger.warn { "CHZZK needs the broadcast channel ${output.channelId}, which the bot cannot see" }
+                return
+            }
+        val enabled = { output.channelId !in disabledChannels }
+        ChzzkChat(config.chzzk).run(enabled, director::activity) { prompt ->
+            while (channel.idLong in replying) delay(200.milliseconds)
+            if (!enabled()) return@run
+
+            val handled = CompletableDeferred<Unit>()
+            scope.inbox(channel).send { Incoming(UserMessage(prompt), Duration.ZERO, handled = handled) }
+            handled.await()
+        }
+    }
 
     private fun CoroutineScope.inbox(channel: MessageChannel): SendChannel<suspend () -> Incoming?> =
         inboxes.computeIfAbsent(channel.idLong) { conversation(channel) }
@@ -163,8 +244,15 @@ class DiscordActor(
     private fun CoroutineScope.conversation(channel: MessageChannel): SendChannel<suspend () -> Incoming?> {
         val inbox = Channel<suspend () -> Incoming?>(Channel.UNLIMITED)
         val session = Session(lmProvider, tools)
-
-        val replying = AtomicBoolean(false)
+        val onAir = configProvider.config.broadcast.selects(channel.idLong)
+        if (onAir) {
+            launch {
+                val speaker = speakers.computeIfAbsent(channel.idLong) { Speaker() }
+                director.run(awaitSilence = { speaker.say {} }) { cue ->
+                    if (channel.idLong !in disabledChannels) reply(channel, session, cue)
+                }
+            }
+        }
 
         launch {
             // Any new message cancels the running reply (after the sentence being said) and restarts the debounce,
@@ -173,22 +261,32 @@ class DiscordActor(
                 .consumeAsFlow()
                 .mapNotNull { it() }
                 .filter { incoming ->
-                    val noted = incoming.filler && replying.get()
-                    if (noted) session.receive(incoming.message)
+                    val noted = incoming.filler && channel.idLong in replying
+                    if (noted) {
+                        session.receive(incoming.message)
+                        incoming.handled?.complete(Unit)
+                    }
                     !noted
                 }.collectLatest { incoming ->
-                    session.receive(incoming.message)
-                    delay(incoming.debounce)
-
                     try {
-                        replying.set(true)
-                        reply(channel, session)
+                        val respond: suspend () -> Unit = {
+                            session.receive(incoming.message)
+                            delay(incoming.debounce)
+                            replying += channel.idLong
+                            // lets tools tell seoah about things that happen later, like a move on the gomoku page
+                            withContext(Conversation { note -> inbox.send { Incoming(UserMessage(note), Duration.ZERO) } }) {
+                                reply(channel, session)
+                            }
+                        }
+                        if (onAir) director.foreground(respond) else respond()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         logger.error(e) { "Failed to respond in ${channel.name} (${channel.id})" }
                     } finally {
-                        replying.set(false)
+                        replying -= channel.idLong
+                        // also when a newer message cut this one short: the reply to that one covers it
+                        incoming.handled?.complete(Unit)
                     }
                 }
         }
@@ -199,6 +297,7 @@ class DiscordActor(
     private suspend fun reply(
         channel: MessageChannel,
         session: Session,
+        autoCue: String? = null,
     ) = coroutineScope {
         val typing =
             launch {
@@ -210,40 +309,65 @@ class DiscordActor(
 
         try {
             var sent = false
+            val speaker = speakers.computeIfAbsent(channel.idLong) { Speaker() }
 
-            session.respond(
-                onToolCall = { channel.sendMessage("`함수를 호출함: ${it.name} ${it.args}`").await() },
-            ) { sentence ->
-                // looked up per sentence: the bot may join or leave mid-reply
-                val voice = voiceConnections.values.find { it.channelId == channel.idLong }?.voice
+            val send: suspend (String) -> Unit = { sentence ->
+                speaker.say {
+                    // Said by the speaker, apart from the reply: a new message (a game move on the page) cuts the reply
+                    // short at once, without waiting for this sentence, and the rest of it is never said.
+                    // looked up per sentence: the bot may join or leave mid-reply
+                    val voice = voiceConnections.values.find { it.channelId == channel.idLong }?.voice
 
-                // In voice the sentence is spoken first and written after: one cut off mid-speech is not
-                // delivered, so it isn't written. Elsewhere its audio is attached to the message, like the old bot.
-                val cue = avatar.prepare(channel.idLong, sentence)
-                val spoken =
-                    voice != null &&
-                        speech(false) {
-                            try {
-                                voice.play(tts.synthesize(sentence), cue?.let { it::audio })
-                            } finally {
-                                cue?.stop()
+                    // In voice the sentence is spoken first and written after: one cut off mid-speech is not
+                    // delivered, so it isn't written. Elsewhere its audio is attached to the message, like the old bot.
+                    val cue = avatar.prepare(channel.idLong, sentence)
+                    val broadcast = configProvider.config.broadcast.takeIf { it.selects(channel.idLong) }
+                    val live = broadcast != null || voice != null
+                    val spoken =
+                        live &&
+                            speech(false) {
+                                try {
+                                    val pcm = tts.synthesize(sentence)
+                                    val observe = cue?.let { it::audio }
+                                    if (broadcast != null) {
+                                        BroadcastAudio(broadcast.sink).play(pcm, voice.takeIf { broadcast.mirrorDiscord }, observe)
+                                    } else {
+                                        checkNotNull(voice).play(pcm, observe)
+                                    }
+                                } finally {
+                                    cue?.stop()
+                                }
                             }
-                        }
-                val recording = if (voice == null) speech(null) { record(sentence) } else null
+                    val recording = if (!live) speech(null) { record(sentence) } else null
 
-                // pause before sending, not after: cancelling the pause must not lose a sentence that was sent
-                if (sent && !spoken) delay(500.milliseconds)
+                    // a short pause between written-only sentences, so they read like typing
+                    if (sent && !spoken) delay(500.milliseconds)
 
-                val messages = sentence.withMentions().chunked(MAX_MESSAGE_LENGTH)
-                messages.forEachIndexed { index, text ->
-                    val message = channel.sendMessage(text)
-                    if (recording != null && index == messages.lastIndex) {
-                        message.addFiles(FileUpload.fromData(recording, "output.wav"))
+                    if (autoCue != null && !spoken) {
+                        director.stop()
+                        logger.warn { "Autonomous rehearsal stopped: no speech output" }
+                        return@say
                     }
-                    message.await()
+                    val messages = (if (autoCue == null) sentence.withMentions() else sentence).chunked(MAX_MESSAGE_LENGTH)
+                    messages.forEachIndexed { index, text ->
+                        val message = channel.sendMessage(text)
+                        if (autoCue != null) message.setAllowedMentions(emptySet())
+                        if (recording != null && index == messages.lastIndex) {
+                            message.addFiles(FileUpload.fromData(recording, "output.wav"))
+                        }
+                        message.await()
+                    }
+                    if (!spoken) cue?.textDelivered()
+                    sent = true
                 }
-                if (!spoken) cue?.textDelivered()
-                sent = true
+            }
+            if (autoCue != null) {
+                session.adLib(autoCue, send)
+            } else {
+                session.respond(
+                    onToolCall = { channel.sendMessage("`함수를 호출함: ${it.name} ${it.args}`").await() },
+                    send = send,
+                )
             }
         } finally {
             typing.cancel()
@@ -260,7 +384,7 @@ class DiscordActor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            logger.warn(e) { "Failed to synthesize speech" }
+            logger.warn(e) { "Failed to synthesize or play speech" }
             fallback
         }
 

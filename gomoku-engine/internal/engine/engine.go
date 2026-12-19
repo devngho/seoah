@@ -357,6 +357,17 @@ type Engine struct {
 	// 마지막 루트 탐색에서 계산한 후보별 점수 (패배 확정 시 방어 수 선택에 사용)
 	rootResults []moveResult
 
+	// ExactRoot: 루트 후보마다 전체 창(window)으로 탐색해 정확한 점수를 얻는다.
+	// 끄면 워커들이 공유 alpha로 가지치기해서, 최선이 아닌 수의 점수는 상한값일 뿐이다.
+	// 후보 목록(Candidates)을 쓸 때 켠다. 그만큼 같은 depth에 시간이 더 든다.
+	ExactRoot bool
+	// 끝까지 마친 마지막 depth의 루트 결과와 그 depth. 예산이 끊긴 반복은 들어가지 않는다.
+	completedResults []moveResult
+	completedDepth   int
+	// 패배 확정이라 bestDefense가 고른 수 (없으면 hasDefense=false)
+	defenseMove [2]int
+	hasDefense  bool
+
 	// Softmax + top-p 샘플링: 활성화하면 마지막 depth의 루트 수 선택에서
 	// 단순 argmax 대신, 각 후보 수의 평가치에 softmax를 적용해 확률적으로
 	// 하나를 뽑는다. top-p(누적 확률 p)로 후보를 추리고, 그 안에서만
@@ -462,6 +473,7 @@ func (e *Engine) FindBestMove(b *board.Board, player board.Stone) (int, int, int
 	// 전에는 PV 수가 없는 상태로 시작한다.
 	e.hasPV = false
 	e.rootDepth = 0
+	e.completedResults, e.completedDepth, e.hasDefense = nil, 0, false
 	atomic.StoreInt64(e.nodesVisited, 0) // 이번 요청의 노드 카운트를 0부터 다시 시작
 
 	for depth := 1; depth <= e.MaxDepth; depth++ {
@@ -482,6 +494,7 @@ func (e *Engine) FindBestMove(b *board.Board, player board.Stone) (int, int, int
 		if e.budgetExceeded() && bestY != -1 {
 			break
 		}
+		e.completedResults, e.completedDepth = e.rootResults, depth
 		if y != -1 {
 			bestY, bestX, bestScore = y, x, score
 			// 다음(depth+1) 반복에서 이 수를 최우선으로 탐색하도록 기록.
@@ -494,6 +507,7 @@ func (e *Engine) FindBestMove(b *board.Board, player board.Stone) (int, int, int
 		if y != -1 && bestScore <= -mateThreshold {
 			// 패배 확정: 상대가 실수할 수 있으므로 위협부터 막는 수를 고른다.
 			bestY, bestX, bestScore = e.bestDefense(b, player)
+			e.defenseMove, e.hasDefense = [2]int{bestY, bestX}, bestY != -1
 			break
 		}
 	}
@@ -613,7 +627,10 @@ func (e *Engine) evaluateRootMoves(b *board.Board, player board.Stone, depth int
 				if CheckWinAt(&boardCopy, y, x, player) {
 					score = config.WinScore - 1
 				} else {
-					alpha := int(atomic.LoadInt64(&sharedAlpha))
+					alpha := config.NegInf
+					if !e.ExactRoot {
+						alpha = int(atomic.LoadInt64(&sharedAlpha))
+					}
 					score = -workerEngine.alphabeta(&boardCopy, depth-1, config.NegInf, -alpha, board.Opponent(player))
 				}
 
@@ -675,6 +692,42 @@ func (e *Engine) searchRootSoftmaxTopP(b *board.Board, player board.Stone, depth
 
 	y, x, score := selectSoftmaxTopP(e.rng, results, e.Softmax.Temperature, e.Softmax.TopP)
 	return y, x, score
+}
+
+// Candidate: 루트 후보 수 하나와 그 평가 점수 (둘 차례인 쪽 관점).
+type Candidate struct {
+	Y, X, Score int
+}
+
+// Candidates: 마지막 FindBestMove에서 끝까지 탐색한 depth의 루트 후보를 점수 높은 순으로
+// 최대 n개 돌려준다(n <= 0이면 전부). 패배 확정이라 방어 수를 골랐으면 그 수가 맨 앞에 온다.
+// 점수가 정확하려면 탐색 전에 ExactRoot를 켜야 한다. 두 번째 반환값은 그 depth다.
+func (e *Engine) Candidates(n int) ([]Candidate, int) {
+	sorted := make([]moveResult, len(e.completedResults))
+	copy(sorted, e.completedResults)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].score > sorted[j].score })
+	if e.hasDefense {
+		for i, r := range sorted {
+			if r.y == e.defenseMove[0] && r.x == e.defenseMove[1] {
+				copy(sorted[1:i+1], sorted[:i])
+				sorted[0] = r
+				break
+			}
+		}
+	}
+	if n > 0 && len(sorted) > n {
+		sorted = sorted[:n]
+	}
+	out := make([]Candidate, len(sorted))
+	for i, r := range sorted {
+		out[i] = Candidate{Y: r.y, X: r.x, Score: r.score}
+	}
+	return out, e.completedDepth
+}
+
+// IsMateScore: 승패가 확정된 점수인지. 양수면 이기고 음수면 진다.
+func IsMateScore(score int) bool {
+	return score >= mateThreshold || score <= -mateThreshold
 }
 
 // selectSoftmaxTopP: 후보 수들의 점수에 softmax를 적용해 확률분포를 만들고,
